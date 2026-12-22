@@ -8,6 +8,8 @@ import { createClient } from "@supabase/supabase-js";
 import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
+import { createRelay } from "./relay.js";
+import { escapeMarkdownV2, findDueReminders } from "./reminders.js";
 
 // Resolve the file path
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -38,6 +40,14 @@ const supabase = createClient(
   process.env.SUPABASE_KEY
 );
 
+// Optional: when set, reminders are delivered by Relay instead of directly.
+const relay = process.env.RELAY_URL
+  ? createRelay({
+      url: process.env.RELAY_URL,
+      apiKey: process.env.RELAY_API_KEY,
+    })
+  : null;
+
 const setWebhook = async () => {
   const webhookURL = `${process.env.SERVER_URL}/bot${process.env.TELEGRAM_BOT_TOKEN}`;
   try {
@@ -47,7 +57,8 @@ const setWebhook = async () => {
     );
     console.log("✅ Webhook set:", response.data);
   } catch (error) {
-    console.error("❌ Error setting webhook:", error);
+    // Only the message: the full error includes the URL, which contains the bot token.
+    console.error("❌ Error setting webhook:", error.message);
   }
 };
 
@@ -91,11 +102,6 @@ const ALLOWED_HOSTS = [
 ];
 const regexPattern = ALLOWED_HOSTS.join("|");
 
-const capitalize = (str) => str.charAt(0).toUpperCase() + str.slice(1);
-const getPlatformName = (host) => capitalize(host.split(".")[0]);
-const escapeMarkdownV2 = (text) =>
-  text.replace(/([_*[\]()~`>#+-=|{}.!])/g, "\\$1");
-
 // Fetch contest data from CList API
 let contestCache = null;
 let lastFetchTime = 0;
@@ -121,7 +127,7 @@ const fetchContests = async () => {
     lastFetchTime = currentTime;
     return contestCache;
   } catch (error) {
-    console.error("Error fetching contests:", error);
+    console.error("Error fetching contests:", error.message);
     return [];
   }
 };
@@ -131,7 +137,7 @@ const sendMessageSafe = async (chatId, text, options = {}) => {
     await bot.sendMessage(chatId, text, options);
     setTimeout(() => {}, 34); // To avoid rate limiting
   } catch (error) {
-    console.error(`❌ Error sending message to ${chatId}:`, error);
+    console.error(`❌ Error sending message to ${chatId}:`, error.message);
     console.error("Error body:", error?.response?.body);
     if (error.response?.statusCode === 403) {
       console.log(`🚫 User ${chatId} blocked the bot. Removing from database.`);
@@ -322,6 +328,29 @@ bot.onText(/\/settimezone (.+)/, async (msg, match) => {
   }
 });
 
+// Sends reminders and returns the ones to record as sent
+const deliverReminders = async (reminders) => {
+  if (!relay) {
+    for (const { record, text } of reminders) {
+      sendMessageSafe(record.chat_id, text, { parse_mode: "MarkdownV2" });
+    }
+    return reminders;
+  }
+
+  const accepted = [];
+  for (const reminder of reminders) {
+    try {
+      await relay.send(reminder.key, reminder.record.chat_id, reminder.text);
+      accepted.push(reminder);
+    } catch (error) {
+      // Not recorded as sent, so the next run tries the rest again.
+      console.error("❌ Relay did not accept a reminder:", error.message);
+      break;
+    }
+  }
+  return accepted;
+};
+
 // Enable command suggestions
 bot.setMyCommands([
   { command: "start", description: "Start the bot" },
@@ -332,7 +361,9 @@ bot.setMyCommands([
     description:
       "Set your timezone using a valid TZ identifier (eg: Asia/Kolkata)",
   },
-]);
+]).catch((error) =>
+  console.error("❌ Error setting commands:", error.message)
+);
 
 // Schedule Job every 10 minutes : send reminders and delete expired contests
 schedule.scheduleJob("*/10 * * * *", async () => {
@@ -340,6 +371,14 @@ schedule.scheduleJob("*/10 * * * *", async () => {
     console.log(
       "🔄 Running scheduled job: Sending reminders & deleting expired contests"
     );
+
+    if (relay) {
+      await relay
+        .checkPending(removeSubscription)
+        .catch((error) =>
+          console.error("❌ Could not check Relay:", error.message)
+        );
+    }
 
     const contests = await fetchContests();
     if (contests.length === 0) {
@@ -358,73 +397,15 @@ schedule.scheduleJob("*/10 * * * *", async () => {
     const sentRemindersSet = new Set(
       sentReminders.map((reminder) => reminder.id)
     );
-    const remindersToStore = [];
+    const reminders = findDueReminders(
+      contests,
+      subscribers,
+      sentRemindersSet,
+      DateTime.utc()
+    );
+    const delivered = await deliverReminders(reminders);
+    const remindersToStore = delivered.map(({ record }) => record);
 
-    for (const { chat_id, timezone } of subscribers) {
-      for (const contest of contests) {
-        const contestStart = DateTime.fromISO(contest.start, {
-          zone: "utc",
-        }).setZone(timezone);
-        const now = DateTime.utc();
-        if (contestStart <= now) {
-          continue;
-        }
-
-        const contestId = contest.id;
-        const hoursLeft = contestStart.diff(DateTime.utc(), "hours").hours;
-        const hostName = getPlatformName(contest.host);
-        const reminder24hrId = `${chat_id}-${hostName}-${contestId}-24hr`;
-        const reminder1hrId = `${chat_id}-${hostName}-${contestId}-1hr`;
-
-        if (
-          hoursLeft <= 24 &&
-          hoursLeft > 1 &&
-          !sentRemindersSet.has(reminder24hrId)
-        ) {
-          try {
-            sendMessageSafe(
-              chat_id,
-              `⏳ *Reminder:* Contest within 24 hours\\!\n${formatContestMessage(
-                contest,
-                timezone
-              )}`,
-              { parse_mode: "MarkdownV2" }
-            );
-            remindersToStore.push({
-              chat_id,
-              contest_id: contestId,
-              reminder_type: "24hr",
-              contest_start: contest.start,
-              host: hostName,
-            });
-          } catch (error) {
-            console.error("Error sending 24hr reminder:", error);
-          }
-        }
-
-        if (hoursLeft <= 1 && !sentRemindersSet.has(reminder1hrId)) {
-          try {
-            sendMessageSafe(
-              chat_id,
-              `🔥 *Reminder:* Contest starts within an hour\\!\n${formatContestMessage(
-                contest,
-                timezone
-              )}`,
-              { parse_mode: "MarkdownV2" }
-            );
-            remindersToStore.push({
-              chat_id,
-              contest_id: contestId,
-              reminder_type: "1hr",
-              contest_start: contest.start,
-              host: hostName,
-            });
-          } catch (error) {
-            console.error("Error sending 1hr reminder:", error);
-          }
-        }
-      }
-    }
     await deleteExpiredContests();
     if (remindersToStore.length === 0) {
       console.log("No new reminders to store.");
@@ -435,29 +416,3 @@ schedule.scheduleJob("*/10 * * * *", async () => {
     console.error("❌ Error in scheduled job:", error);
   }
 });
-
-// format contest message with timezone conversion
-const formatContestMessage = (contest, timezone) => {
-  const startTime = escapeMarkdownV2(
-    DateTime.fromISO(contest.start, { zone: "utc" })
-      .setZone(timezone)
-      .toFormat("d LLLL yyyy  h:mm a (z)")
-  );
-
-  const endTime = escapeMarkdownV2(
-    DateTime.fromISO(contest.end, { zone: "utc" })
-      .setZone(timezone)
-      .toFormat("d LLLL yyyy  h:mm a (z)")
-  );
-
-  const hours = Math.floor(contest.duration / 3600);
-  const minutes = Math.round((contest.duration % 3600) / 60);
-  return (
-    `📢 *${escapeMarkdownV2(contest.event)}*\n` +
-    `🌐 *Platform:* ${escapeMarkdownV2(getPlatformName(contest.host))}\n` +
-    `⏳ *Duration:* ${escapeMarkdownV2(`${hours} hr ${minutes} min`)}\n` +
-    `🕒 *Start:* ${startTime}\n` +
-    `🕒 *End:* ${endTime}\n` +
-    `🔗 *Join Here:* [Click Here](${escapeMarkdownV2(contest.href)})`
-  );
-};

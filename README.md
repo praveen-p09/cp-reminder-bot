@@ -109,6 +109,22 @@ SET_WEBHOOK=true
 node bot.js
 ```
 
+### Optional: deliver reminders through Relay
+
+By default the bot sends reminders directly, and a failed send is lost. With
+[Relay](https://github.com/praveen-p09/relay), failed sends are retried and repeated
+requests never create a second reminder. Add to **.env**:
+
+```ini
+RELAY_URL=https://your-relay-url
+RELAY_API_KEY=rk_your-key
+```
+
+Relay must use the same `TELEGRAM_BOT_TOKEN` as this bot. Command replies are still sent
+directly. Remove `RELAY_URL` to go back to direct sending.
+
+Run the tests with `npm test`.
+
 ---
 
 ## 🎯 Future Enhancements
